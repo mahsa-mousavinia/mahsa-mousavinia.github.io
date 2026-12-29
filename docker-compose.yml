@@ -1,0 +1,12 @@
+services:
+  mahsa-portfolio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: mahsa-portfolio
+
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:3001:80"
