@@ -1,0 +1,132 @@
+name: Deploy Portfolio to VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mahsa-portfolio-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Portfolio
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build project
+        run: npm run build
+
+      - name: Validate build
+        run: |
+          test -s dist/index.html
+          test -s dist/projects.html
+          test -s dist/404.html
+          test -d dist/assets
+
+      - name: Create deployment archive
+        run: |
+          cd dist
+          zip -qr ../release.zip .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mahsa-portfolio-release
+          path: release.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to VPS
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mahsa-portfolio-release
+
+      - name: Deploy via SSH
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PASSPHRASE: ${{ secrets.SSH_PASSPHRASE }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          SSH_DIR=$(mktemp -d)
+          trap 'rm -rf "$SSH_DIR"; ssh-agent -k >/dev/null 2>&1 || true' EXIT
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$SSH_DIR/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > "$SSH_DIR/known_hosts"
+
+          chmod 600 "$SSH_DIR/key"
+
+          cat > "$SSH_DIR/askpass" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$SSH_PASSPHRASE"
+          EOF
+
+          chmod 700 "$SSH_DIR/askpass"
+
+          eval "$(ssh-agent -s)"
+
+          export SSH_ASKPASS="$SSH_DIR/askpass"
+          export SSH_ASKPASS_REQUIRE=force
+          export DISPLAY=:0
+
+          ssh-add "$SSH_DIR/key" < /dev/null
+
+          unset SSH_PRIVATE_KEY SSH_PASSPHRASE
+
+          ssh -T \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o ConnectTimeout=20 \
+            -o HostKeyAlgorithms=ssh-ed25519 \
+            "$SSH_USER@$SSH_HOST" < release.zip
+
+      - name: Verify portfolio website
+        run: |
+          curl --fail --silent --show-error \
+            --retry 3 --retry-delay 3 \
+            --max-time 20 \
+            https://mahsamousavinia.ir/ \
+            -o /dev/null
+
+          curl --fail --silent --show-error \
+            --retry 3 --retry-delay 3 \
+            --max-time 20 \
+            https://mahsamousavinia.ir/projects \
+            -o /dev/null
+
+          echo "Portfolio website is reachable!"
